@@ -17,6 +17,12 @@ const MaxPoints = 200_000
 // DefaultWindowSec is the initial live chart window.
 const DefaultWindowSec = 300.0
 
+// gapBreakSec is the longest spacing still drawn as a continuous line. The
+// sampler never runs slower than 60 s, so anything beyond two minutes means the
+// machine slept (or the sampler stalled); joining those points would draw a
+// line through a range that has no data at all.
+const gapBreakSec = 120.0
+
 // Chart holds the samples shown by the plot and its view state.
 type Chart struct {
 	X    []float64
@@ -332,8 +338,8 @@ func (c *Ctx) DrawChart(ch *Chart, plot Rect) {
 		fontTitle, c.T.Faint, win32.DT_CENTER)
 
 	// Curves.
-	c.drawPaths(ch.cpuCache, c.T.CPU)
-	c.drawPaths(ch.memCache, c.T.Mem)
+	c.drawPaths(ch.cpuCache, c.T.CPU, plot)
+	c.drawPaths(ch.memCache, c.T.Mem, plot)
 
 	if ch.showLowHigh {
 		c.drawAutoScaleMarkers(ch, plot, fontTick)
@@ -344,7 +350,7 @@ func (c *Ctx) DrawChart(ch *Chart, plot Rect) {
 	}
 }
 
-func (c *Ctx) drawPaths(paths [][]win32.PointF, col color.RGBA) {
+func (c *Ctx) drawPaths(paths [][]win32.PointF, col color.RGBA, plot Rect) {
 	width := 2 * c.Scale
 	if width < 1.6 {
 		width = 1.6
@@ -353,9 +359,53 @@ func (c *Ctx) drawPaths(paths [][]win32.PointF, col color.RGBA) {
 		if len(path) < 2 {
 			continue
 		}
-		c.P.Polyline(path, width)
+		for i := 1; i < len(path); i++ {
+			a, b := path[i-1], path[i]
+			x0, y0, x1, y1, ok := clipSegment(a.X, a.Y, b.X, b.Y, plot)
+			if !ok {
+				continue
+			}
+			c.P.Segment(x0, y0, x1, y1, width)
+		}
 	}
 	c.P.Composite(c.S, col)
+}
+
+// clipSegment trims a segment to r. Chart curves must never paint outside the
+// plot area, no matter how far a sample maps from it.
+func clipSegment(x0, y0, x1, y1 float64, r Rect) (float64, float64, float64, float64, bool) {
+	dx, dy := x1-x0, y1-y0
+	t0, t1 := 0.0, 1.0
+	p := [4]float64{-dx, dx, -dy, dy}
+	q := [4]float64{
+		x0 - float64(r.X), float64(r.Right()) - x0,
+		y0 - float64(r.Y), float64(r.Bottom()) - y0,
+	}
+	for i := 0; i < 4; i++ {
+		if p[i] == 0 {
+			if q[i] < 0 {
+				return 0, 0, 0, 0, false
+			}
+			continue
+		}
+		t := q[i] / p[i]
+		if p[i] < 0 {
+			if t > t1 {
+				return 0, 0, 0, 0, false
+			}
+			if t > t0 {
+				t0 = t
+			}
+		} else {
+			if t < t0 {
+				return 0, 0, 0, 0, false
+			}
+			if t < t1 {
+				t1 = t
+			}
+		}
+	}
+	return x0 + t0*dx, y0 + t0*dy, x0 + t1*dx, y0 + t1*dy, true
 }
 
 func (c *Ctx) drawAutoScaleMarkers(ch *Chart, plot Rect, font *win32.Font) {
@@ -561,20 +611,31 @@ func buildPaths(x, values []float64, lo, hi float64, plot Rect, yMin, yMax float
 	if count <= plot.W*2 {
 		var paths [][]win32.PointF
 		current := make([]win32.PointF, 0, count)
+		flush := func() {
+			if len(current) > 1 {
+				paths = append(paths, current)
+			}
+			current = nil
+		}
+		prevX := 0.0
+		hasPrev := false
 		for i := left; i < right; i++ {
 			v := values[i]
 			if math.IsNaN(v) {
-				if len(current) > 1 {
-					paths = append(paths, current)
-				}
-				current = current[:0]
+				flush()
+				hasPrev = false
 				continue
 			}
+			// A sleep/resume hole must stay a hole instead of becoming one
+			// long straight segment across the plot.
+			if hasPrev && x[i]-prevX > gapBreakSec {
+				flush()
+			}
 			current = append(current, win32.PointF{X: xOf(x[i]), Y: yOf(v)})
+			prevX = x[i]
+			hasPrev = true
 		}
-		if len(current) > 1 {
-			paths = append(paths, current)
-		}
+		flush()
 		return paths
 	}
 
@@ -586,6 +647,8 @@ func buildPaths(x, values []float64, lo, hi float64, plot Rect, yMin, yMax float
 	var paths [][]win32.PointF
 	current := make([]win32.PointF, 0, plot.W*2)
 	column := -1
+	prevX := 0.0
+	hasPrev := false
 	var minV, maxV, firstV, lastV float64
 	valid := false
 
@@ -609,6 +672,19 @@ func buildPaths(x, values []float64, lo, hi float64, plot Rect, yMin, yMax float
 	}
 
 	for i := left; i < right; i++ {
+		v := values[i]
+		if math.IsNaN(v) {
+			if valid {
+				flush()
+				valid = false
+			}
+			hasPrev = false
+			continue
+		}
+		if hasPrev && x[i]-prevX > gapBreakSec {
+			flush()
+			valid = false
+		}
 		col := int((x[i] - lo) / bucketWidth)
 		if col >= plot.W {
 			col = plot.W - 1
@@ -618,14 +694,6 @@ func buildPaths(x, values []float64, lo, hi float64, plot Rect, yMin, yMax float
 			column = col
 			valid = false
 		}
-		v := values[i]
-		if math.IsNaN(v) {
-			if valid {
-				flush()
-				valid = false
-			}
-			continue
-		}
 		if !valid {
 			minV, maxV, firstV = v, v, v
 			valid = true
@@ -634,6 +702,8 @@ func buildPaths(x, values []float64, lo, hi float64, plot Rect, yMin, yMax float
 			maxV = math.Max(maxV, v)
 		}
 		lastV = v
+		prevX = x[i]
+		hasPrev = true
 	}
 	flush()
 	if len(current) > 1 {

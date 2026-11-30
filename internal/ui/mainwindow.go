@@ -20,7 +20,7 @@ import (
 // AppName and Version are shown in the title bar and notifications.
 const (
 	AppName = "SysGauge"
-	Version = "2.0.2"
+	Version = "2.0.3"
 
 	// WindowTitlePrefix 是主窗口标题的固定前缀（两版一致），供单实例探测
 	// 判断已有窗口是否已经显示。
